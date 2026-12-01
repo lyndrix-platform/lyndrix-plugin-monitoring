@@ -2134,7 +2134,13 @@ class MonitoringService:
             if record:
                 if record.owner_source != data.owner_source and not data.force:
                     raise ValueError(f"Monitor '{data.monitor_id}' is owned by '{record.owner_source}'")
-                if record.is_admin_overridden and record.owner_source == data.owner_source:
+                if (
+                    record.is_admin_overridden
+                    and record.owner_source == data.owner_source
+                    and not data.declared_disabled
+                ):
+                    # A declared opt-out keeps the admin flag: the pause is not
+                    # lifted behind the operator's back (the monitor stays off anyway).
                     record.is_admin_overridden = False
                 if record.config_hash == desired_hash and record.owner_source == data.owner_source:
                     stored_clean = sanitized_metadata_json(record.metadata_json)
@@ -2879,6 +2885,7 @@ class MonitoringService:
                 continue
             target = svc.get("url") or svc.get("target") or svc.get("address")
             monitor_type = MonitorType.HTTP if target and str(target).startswith(("http://", "https://")) else MonitorType.SERVICE
+            opt_out = svc.get("monitoring_enabled") is False
             try:
                 self.upsert_monitor(MonitorUpsert(
                     monitor_id=f"service:{host_name}:{service_name}",
@@ -2891,7 +2898,11 @@ class MonitoringService:
                     service_name=service_name,
                     logical_group=svc.get("site") or svc.get("stage") or "iac",
                     source_hash=payload.source_revision,
-                    enabled=bool(target),
+                    # ``monitoring_enabled`` is resolved by the orchestrator (controller
+                    # ``config.monitoring`` > service.yml ``monitoring.enabled`` > on).
+                    # Only an explicit False opts out; absent (older orchestrator) = on.
+                    enabled=bool(target) and not opt_out,
+                    declared_disabled=opt_out,
                     ci_id=_ci(svc.get("ci_id")),
                     host_ci_id=_ci(svc.get("host_ci_id")),
                     # The service ``config`` block (env + secrets) and ``git_repo``
