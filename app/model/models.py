@@ -225,6 +225,9 @@ class MonitorUpsert(BaseModel):
     # Part of the config hash: a changed ci_id is a changed monitor.
     ci_id: Optional[str] = Field(default=None, max_length=36)
     host_ci_id: Optional[str] = Field(default=None, max_length=36)
+    # Declarative opt-out (service.yml / controller ``monitoring: false``): the
+    # monitor exists but is never probed, and an admin pause survives the sync.
+    declared_disabled: bool = False
     force: bool = False
 
 

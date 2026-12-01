@@ -15,6 +15,7 @@ other plugins (e.g. ITSM). It speaks the shared maintenance-window contract of
 - Infrastructure and service state monitoring
 - Passive monitoring-result ingestion with admin override
 - Inventory sync from the IaC orchestrator (`POST /inventory-sync`, incl. `ci_id`)
+- Per-service opt-out: `monitoring_enabled: false` in the sync keeps the monitor disabled (no probes, outages or incidents); an admin pause then survives the sync
 - Maintenance windows and overrides (consumed from the bus, manual ones in the UI), state `MAINTENANCE`
 - Outage rule: `monitoring:outage_persisted` after `offline_minutes` outside maintenance
 - Modular UI with toolbar and preferences

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-01
+
+### Added
+- **Declarative monitoring opt-out.** A service entry of `POST /inventory-sync` with `monitoring_enabled: false`
+  (IaC orchestrator >= 1.9.0, from `service.yml` `monitoring.enabled` or the controller's `config.monitoring`)
+  creates/keeps the monitor disabled (`PAUSED`): it is not probed, raises no outage and therefore no ITSM
+  incident. Removing the flag re-enables it on the next sync.
+- An admin pause is no longer reset by the inventory sync while the opt-out is set (`MonitorUpsert.declared_disabled`).
+  Without the flag the old behaviour is unchanged (the sync owns the monitor and clears the pause).
+
 ## [1.8.0] - 2026-11-15
 Security and reliability audit 2026-11.
 Minimum core unchanged (API 1.13); newer core APIs are used only behind `getattr`. No React bundle rebuild needed.
