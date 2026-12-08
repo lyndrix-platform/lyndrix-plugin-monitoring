@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-09
+
+### Added
+- **Maintenance set by hand at a host covers the services on it.** A manual override or a manual window stored for
+  the host itself (its CI, or its host monitor) now also puts the service monitors of that host into maintenance, even
+  when they have a CI of their own and were not named: `DOWN` is stored as `MAINTENANCE`, no outage is reported, and the
+  outage clock starts when the host's maintenance ends. Before, this only worked while the host itself was down, or for
+  the monitors the UI listed at the moment the override was created (a call with the host CI alone, or a service added
+  later, was not covered).
+- Read APIs carry `maintenance_from_host` (`true` while a monitor is in maintenance only because of its host) next to
+  the unchanged `in_maintenance`, `maintenance_until` and `maintenance_source`; `GET /outages` carries it as well.
+
+### Unchanged on purpose
+- Windows a **publisher** stores for a host (the orchestrator's planned windows) are not applied to its services here.
+  The orchestrator hands them to the services itself (`inherited_from: "host"` / `"host+own"`), and only there a host can
+  keep its windows to itself (`inherit: false`).
+- Overrides of a publisher that name a host are not applied to its other services either: the orchestrator's deploy
+  override lists the deployed service and its host for every single deploy.
+- Manual maintenance created for one service that has no CI of its own (it is stored under the host's `ci_id`) stays
+  with that service and the host, as before.
+
+No schema change, no new setting, no React bundle rebuild.
+
 ## [1.9.0] - 2026-12-01
 
 ### Added

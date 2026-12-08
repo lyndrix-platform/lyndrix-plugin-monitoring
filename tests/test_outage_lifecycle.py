@@ -378,3 +378,168 @@ def test_service_on_a_healthy_host_is_silent_inside_the_windows_inherited_from_i
     record = mnt._monitor_record(web)
     assert mnt.cache.state_for(record, NOW + 70 * MIN).active
     assert not mnt.cache.state_for(record, NOW + 50 * MIN).active
+
+
+# ── Maintenance set by hand at the host covers its services (1.10.0) ─────────
+
+
+def _states(svc, *mids):
+    return {m["monitor_id"]: m["latest_state"] for m in svc.list_monitors() if m["monitor_id"] in mids}
+
+
+def _decorated(svc, mid, now):
+    record = svc.maintenance._monitor_record(mid)
+    payload = {"monitor_id": mid}
+    svc.maintenance.decorate(payload, record, {}, now)
+    return payload
+
+
+def test_manual_override_at_the_host_silences_its_services_while_the_host_is_up(svc, clock):
+    """An operator starts maintenance for the host CI only (API, no monitor list)
+    and restarts something on it: the host answers, its services do not. No
+    incident for them while the override runs; their clock starts when it ends."""
+    from app.model.models import OverrideCreate
+
+    host, (web, db, legacy) = _host_with_services(svc)
+    mnt = svc.maintenance
+    mnt.create_override(OverrideCreate(ci_ids=[HOST_CI], minutes=30, reason="docker restart"))
+    _up(svc, host)
+    for mid in (web, db, legacy):
+        _down(svc, mid)
+    assert _states(svc, web, db, legacy) == {web: "MAINTENANCE", db: "MAINTENANCE", legacy: "MAINTENANCE"}
+
+    stats = mnt.evaluate_outages(now=NOW + 20 * MIN)
+    assert stats["suppressed"] == 3 and stats["held"] == 0 and _persisted(svc) == []
+
+    shown = _decorated(svc, web, NOW + 20 * MIN)
+    assert shown["in_maintenance"] is True and shown["maintenance_source"] == "override"
+    assert shown["maintenance_from_host"] is True
+    assert shown["maintenance_until"] == "2026-10-20T12:30:00Z"
+    assert _decorated(svc, host, NOW + 20 * MIN)["maintenance_from_host"] is False
+    assert [o["maintenance_from_host"] for o in mnt.list_outages()] == [True, True, False]  # db, web, legacy (host CI)
+
+    # Ten minutes after the override ended, not ten minutes after the service went down.
+    assert mnt.evaluate_outages(now=NOW + 39 * MIN)["persisted"] == 0
+    assert mnt.evaluate_outages(now=NOW + 40 * MIN)["persisted"] == 3
+    assert sorted(p["monitor_id"] for p in _persisted(svc)) == [db, legacy, web]
+    assert _decorated(svc, web, NOW + 40 * MIN)["maintenance_from_host"] is False
+
+
+def test_manual_host_override_ended_early_restarts_the_service_clock_after_the_linger(svc, clock):
+    from app.model.models import OverrideCreate
+
+    host, (web, _db, _legacy) = _host_with_services(svc)
+    mnt = svc.maintenance
+    created = mnt.create_override(OverrideCreate(ci_ids=[HOST_CI], minutes=120))
+    _up(svc, host)
+    _down(svc, web)
+    clock["now"] = NOW + 10 * MIN
+    assert mnt.end_manual_override(created["override_id"]) == "ended"  # lingers 15 min → 12:25
+    assert mnt.evaluate_outages(now=NOW + 20 * MIN)["suppressed"] == 1
+    assert mnt.evaluate_outages(now=NOW + 34 * MIN)["persisted"] == 0
+    assert mnt.evaluate_outages(now=NOW + 35 * MIN)["persisted"] == 1
+    assert [p["monitor_id"] for p in _persisted(svc)] == [web]
+
+
+@pytest.mark.parametrize("target", ["ci", "host_monitor"])
+def test_manual_window_at_the_host_silences_its_services_while_the_host_is_up(svc, clock, target):
+    from app.model.models import WindowCreate
+
+    host, (web, db, _legacy) = _host_with_services(svc)
+    mnt = svc.maintenance
+    window = _o._once(NOW - MIN, NOW + 30 * MIN)
+    data = WindowCreate(ci_id=HOST_CI, windows=[window]) if target == "ci" else WindowCreate(monitor_id=host, windows=[window])
+    mnt.create_manual_window(data)
+    _up(svc, host)
+    for mid in (web, db):
+        _down(svc, mid)
+    stats = mnt.evaluate_outages(now=NOW + 20 * MIN)
+    assert stats["suppressed"] == 2 and stats["held"] == 0 and _persisted(svc) == []
+    shown = _decorated(svc, web, NOW + 20 * MIN)
+    assert shown["maintenance_source"] == "window" and shown["maintenance_from_host"] is True
+    assert mnt.evaluate_outages(now=NOW + 39 * MIN)["persisted"] == 0
+    assert mnt.evaluate_outages(now=NOW + 40 * MIN)["persisted"] == 2
+
+
+def test_window_published_for_the_host_alone_does_not_silence_its_services(svc, clock):
+    """Planned host windows come from a publisher. The orchestrator hands them to
+    the services itself (``host+own``) — unless the host keeps them to itself
+    (``inherit: false``). Monitoring must not undo that: a window stored for the
+    host CI by a publisher leaves a service with its own CI reporting."""
+    host, (web, _db, _legacy) = _host_with_services(svc)
+    _o._publish(
+        svc,
+        _o._item(HOST_CI, windows=[_o._once(NOW - MIN, NOW + 60 * MIN)]),
+        _o._item(WEB_CI, kind="service", windows=[], host_ci_id=HOST_CI),
+    )
+    mnt = svc.maintenance
+    _up(svc, host)
+    _down(svc, web)
+    assert _states(svc, web) == {web: "DOWN"}
+    stats = mnt.evaluate_outages(now=NOW + 10 * MIN)
+    assert stats["suppressed"] == 0 and [p["monitor_id"] for p in _persisted(svc)] == [web]
+    assert _decorated(svc, web, NOW + 10 * MIN)["maintenance_from_host"] is False
+
+
+def test_published_override_naming_the_host_does_not_silence_its_other_services(svc, clock):
+    """The orchestrator's deploy override lists the deployed service AND its host.
+    Only that service (and the host itself) is in maintenance — the other
+    services on the host keep reporting."""
+    from core.api import maintenance as mw
+
+    host, (web, db, _legacy) = _host_with_services(svc)
+    mnt = svc.maintenance
+    mnt.on_override_started({
+        "override_id": "iac-job-7", "ci_ids": [DB_CI, HOST_CI], "until": mw.iso(NOW + 30 * MIN),
+        "source": "iac-orchestrator", "started_at": mw.iso(NOW), "linger_minutes": 0,
+    })
+    _up(svc, host)
+    for mid in (web, db):
+        _down(svc, mid)
+    stats = mnt.evaluate_outages(now=NOW + 10 * MIN)
+    assert stats["suppressed"] == 1 and [p["monitor_id"] for p in _persisted(svc)] == [web]
+
+
+def test_manual_maintenance_of_one_service_that_borrows_the_host_ci_stays_off_the_other_services(svc, clock):
+    """A service without a CI of its own is stored under the host's ci_id. An
+    override or window created for THAT monitor is not maintenance of the host:
+    the services with their own CI keep reporting."""
+    from app.model.models import OverrideCreate, WindowCreate
+
+    host, (web, db, legacy) = _host_with_services(svc)
+    mnt = svc.maintenance
+    mnt.create_override(OverrideCreate(monitor_ids=[legacy], minutes=30))
+    mnt.create_manual_window(WindowCreate(monitor_id=legacy, windows=[_o._once(NOW - MIN, NOW + 30 * MIN)]))
+    _up(svc, host)
+    for mid in (web, db, legacy):
+        _down(svc, mid)
+    stats = mnt.evaluate_outages(now=NOW + 10 * MIN)
+    assert stats["suppressed"] == 1
+    assert sorted(p["monitor_id"] for p in _persisted(svc)) == [db, web]
+
+
+def test_manual_host_maintenance_reaches_a_service_added_afterwards(svc, clock):
+    """The UI lists the host's monitors when the override is created; a service
+    that appears later is covered through the host CI all the same."""
+    from app.model.models import OverrideCreate
+
+    host, (web, db, legacy) = _host_with_services(svc)
+    mnt = svc.maintenance
+    mnt.create_override(OverrideCreate(monitor_ids=[host, web, db, legacy], ci_ids=[HOST_CI, WEB_CI, DB_CI], minutes=30))
+    late = _service(svc, "service:h:late", "h", ci_id=SVC_CI, host_ci_id=HOST_CI)
+    _up(svc, host)
+    _down(svc, late)
+    assert _states(svc, late) == {late: "MAINTENANCE"}
+    assert mnt.evaluate_outages(now=NOW + 20 * MIN)["suppressed"] == 1 and _persisted(svc) == []
+
+
+def test_own_maintenance_of_a_service_is_not_reported_as_from_the_host(svc, clock):
+    from app.model.models import OverrideCreate
+
+    host, (web, _db, _legacy) = _host_with_services(svc)
+    mnt = svc.maintenance
+    mnt.create_override(OverrideCreate(ci_ids=[HOST_CI], minutes=30))
+    mnt.create_override(OverrideCreate(ci_ids=[WEB_CI], minutes=60))
+    shown = _decorated(svc, web, NOW + 10 * MIN)
+    assert shown["in_maintenance"] is True and shown["maintenance_from_host"] is False
+    assert shown["maintenance_until"] == "2026-10-20T13:00:00Z"
