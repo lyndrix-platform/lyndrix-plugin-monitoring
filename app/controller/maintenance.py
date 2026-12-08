@@ -1,5 +1,8 @@
 """Maintenance windows, overrides and the outage rule (1.7.0, core API >= 1.13).
 
+Since 1.10.0 a service also follows the maintenance an operator set by hand at
+its host (``HOST_MAINTENANCE_SOURCES``, ``MaintenanceCache.state_for``).
+
 Three layers, all driven by ``MonitoringService``:
 
 * :class:`MaintenanceStore` — the shared tables ``monitoring_maintenance_windows``,
@@ -47,6 +50,14 @@ from ..model.models import (
 
 #: ``source`` of windows/overrides created in this plugin's UI/API.
 MANUAL_SOURCE = "monitoring"
+#: Sources whose maintenance AT A HOST also covers the services on that host
+#: (see ``MaintenanceCache.state_for``). Only what an operator set here by hand:
+#: windows a publisher plans for a host reach its services through that
+#: publisher (the orchestrator unites them per service unless the host says
+#: ``inherit: false``), and a deploy override of the orchestrator names the host
+#: CI for every single service deploy — applying those to the whole host would
+#: silence all its services each time one of them is deployed.
+HOST_MAINTENANCE_SOURCES = frozenset({MANUAL_SOURCE})
 #: ``reason`` of the ``monitoring:monitors_changed`` broadcast that tells the
 #: peers to reload their maintenance cache (``"maintenance"`` already means
 #: "destructive maintenance ran, reload your probe jobs").
@@ -737,28 +748,34 @@ class MaintenanceStore:
     def load_snapshot(
         self,
     ) -> Tuple[
-        List[MaintenanceWindowRecord], List[MaintenanceOverrideRecord], Dict[str, str]
+        List[MaintenanceWindowRecord],
+        List[MaintenanceOverrideRecord],
+        Dict[str, str],
+        Dict[str, str],
     ]:
+        """``(windows, overrides, host_ci, host_monitor_ci)`` — ``host_ci`` maps a
+        host name, ``host_monitor_ci`` the id of a host (``server``) monitor to
+        the CI of that host."""
         session = self._session()
         if session is None:
-            return [], [], {}
+            return [], [], {}, {}
         try:
             windows = session.query(MaintenanceWindowRecord).all()
             overrides = session.query(MaintenanceOverrideRecord).all()
-            host_ci = {
-                host_name: ci_id
-                for host_name, ci_id in session.query(
-                    MonitorRecord.host_name, MonitorRecord.ci_id
+            hosts = (
+                session.query(
+                    MonitorRecord.monitor_id, MonitorRecord.host_name, MonitorRecord.ci_id
                 )
                 .filter(
                     MonitorRecord.monitor_type == MonitorType.SERVER.value,
                     MonitorRecord.ci_id.isnot(None),
-                    MonitorRecord.host_name.isnot(None),
                 )
                 .all()
-            }
+            )
+            host_ci = {host_name: ci_id for _mid, host_name, ci_id in hosts if host_name}
+            host_monitor_ci = {monitor_id: ci_id for monitor_id, _host, ci_id in hosts}
             session.expunge_all()
-            return windows, overrides, host_ci
+            return windows, overrides, host_ci, host_monitor_ci
         finally:
             session.close()
 
@@ -766,6 +783,12 @@ class MaintenanceStore:
 # --------------------------------------------------------------------------- #
 # Cache
 # --------------------------------------------------------------------------- #
+
+
+#: Memo key of one evaluated state: the monitor id (only when the monitor has
+#: windows/overrides of its own), its ci_id, and the host ci_id when the host's
+#: manual maintenance is part of the evaluation.
+_MemoKey = Tuple[Optional[str], Optional[str], Optional[str]]
 
 
 def _attrs(
@@ -806,17 +829,34 @@ class MaintenanceCache:
         self._kind_by_ci: Dict[str, str] = {}
         self._name_by_ci: Dict[str, str] = {}
         self._host_ci: Dict[str, str] = {}
+        # Maintenance set by hand at a host itself (HOST_MAINTENANCE_SOURCES), by
+        # host ci_id — what the services on that host follow; see state_for.
+        self._host_windows_by_ci: Dict[str, List[mw.Schedule]] = {}
+        self._host_overrides_by_ci: Dict[str, List[mw.Override]] = {}
         self.loaded_at: float = 0.0
         self.generation = 0
-        # (monitor-level key, ci_id) → (computed_at, valid_until, state); see state_for.
-        self._state_memo: Dict[Tuple[Optional[str], Optional[str]], Tuple[datetime, datetime, mw.MaintenanceState]] = {}
+        # (monitor-level key, ci_id, host ci_id) → (computed_at, valid_until, state); see _evaluate.
+        self._state_memo: Dict[_MemoKey, Tuple[datetime, datetime, mw.MaintenanceState]] = {}
 
     # -- loading -----------------------------------------------------------------
 
     def reload(self) -> None:
-        windows, overrides, host_ci = self.store.load_snapshot()
+        windows, overrides, host_ci, host_monitor_ci = self.store.load_snapshot()
         by_ci: Dict[str, List[mw.Schedule]] = {}
         by_monitor: Dict[str, List[mw.Schedule]] = {}
+        host_windows: Dict[str, List[mw.Schedule]] = {}
+        host_overrides: Dict[str, List[mw.Override]] = {}
+
+        def targets_host(ci_id: str, monitor_ids: Sequence[str]) -> bool:
+            """A manual row names ``ci_id`` either directly (no monitor) or through
+            the monitors it was created for. It is maintenance of the HOST only
+            when one of those is the host monitor itself: a service without a CI
+            of its own borrows the host's ci_id, and maintenance set for that one
+            service must not spread to every other service on the host."""
+            return not monitor_ids or any(
+                host_monitor_ci.get(mid) == ci_id for mid in monitor_ids
+            )
+
         rules: Dict[str, mw.IncidentRule] = {}
         kinds: Dict[str, str] = {}
         names: Dict[str, str] = {}
@@ -832,6 +872,10 @@ class MaintenanceCache:
                 continue
             if row.ci_id:
                 by_ci.setdefault(row.ci_id, []).extend(schedules)
+                if row.source in HOST_MAINTENANCE_SOURCES and targets_host(
+                    row.ci_id, [row.monitor_id] if row.monitor_id else []
+                ):
+                    host_windows.setdefault(row.ci_id, []).extend(schedules)
                 if row.ci_id not in kinds or row.source != MANUAL_SOURCE:
                     kinds[row.ci_id] = row.kind or "generic"
                     names[row.ci_id] = row.name or row.ci_id
@@ -860,10 +904,13 @@ class MaintenanceCache:
             if mw.override_until(ov) <= now:
                 continue  # expired — purge_expired removes it eventually
             ov_all.append(ov)
+            monitor_ids = [str(mid) for mid in _loads(row.monitor_ids_json, []) or []]
             for ci in ov.ci_ids:
                 ov_ci.setdefault(ci, []).append(ov)
-            for mid in _loads(row.monitor_ids_json, []) or []:
-                ov_monitor.setdefault(str(mid), []).append(ov)
+                if ov.source in HOST_MAINTENANCE_SOURCES and targets_host(ci, monitor_ids):
+                    host_overrides.setdefault(ci, []).append(ov)
+            for mid in monitor_ids:
+                ov_monitor.setdefault(mid, []).append(ov)
         # Swap atomically (plain attribute assignment; readers run under the GIL).
         self._windows_by_ci, self._windows_by_monitor = by_ci, by_monitor
         self._overrides, self._overrides_by_ci, self._overrides_by_monitor = (
@@ -873,6 +920,7 @@ class MaintenanceCache:
         )
         self._rules_by_ci, self._kind_by_ci, self._name_by_ci = rules, kinds, names
         self._host_ci = dict(host_ci)
+        self._host_windows_by_ci, self._host_overrides_by_ci = host_windows, host_overrides
         self._state_memo = {}  # everything below was computed from the old tables
         self.loaded_at = time.monotonic()
         self.generation += 1
@@ -943,13 +991,35 @@ class MaintenanceCache:
 
     def state_for(self, record: Any, now: datetime) -> mw.MaintenanceState:
         """Effective maintenance state of one monitor: its own manual windows and
-        overrides (by monitor_id) plus those of its (effective) CI.
+        overrides (by monitor_id), those of its (effective) CI and — for a
+        service — the maintenance an operator set by hand at its host
+        (``_host_part``).
 
-        Memoised per CI (per monitor only when the monitor has windows/overrides
-        of its own). An entry is reused only for a later ``now`` that lies before
-        both the TTL and the next known transition (end of the running window,
-        start of the next one, start of a future override), so a reused state is
-        never stale; ``reload()`` drops the memo when the tables changed."""
+        Memoised, see ``_evaluate``."""
+        key, schedules, overrides = self._own_part(record)
+        host_ci_id, host_schedules, host_overrides = self._host_part(record)
+        if host_ci_id:
+            key = (key[0], key[1], host_ci_id)
+            schedules = schedules + host_schedules
+            overrides = overrides + host_overrides
+        return self._evaluate(key, schedules, overrides, aware(now))
+
+    def from_host(self, record: Any, now: datetime) -> bool:
+        """True while the monitor is in maintenance ONLY because of its host:
+        nothing of its own (monitor, CI) is active, the manual maintenance of the
+        host is. Additive information for the read APIs — ``state_for`` keeps
+        returning the plain ``window``/``override`` source."""
+        host_ci_id, _schedules, _overrides = self._host_part(record)
+        if not host_ci_id or not self.state_for(record, now).active:
+            return False
+        key, schedules, overrides = self._own_part(record)
+        return not self._evaluate(key, schedules, overrides, aware(now)).active
+
+    def _own_part(
+        self, record: Any
+    ) -> Tuple[_MemoKey, List[mw.Schedule], List[mw.Override]]:
+        """Windows/overrides at the monitor itself and at its (effective) CI,
+        with the memo key of exactly that set."""
         monitor_id, *_rest = _attrs(record)
         ci_id, _host_ci_id = self.resolve_ci(record)
         own_schedules = self._windows_by_monitor.get(monitor_id, ())
@@ -959,11 +1029,48 @@ class MaintenanceCache:
         if ci_id:
             schedules.extend(self._windows_by_ci.get(ci_id, ()))
             overrides.extend(self._overrides_by_ci.get(ci_id, ()))
+        key = (monitor_id if (own_schedules or own_overrides) else None, ci_id, None)
+        return key, schedules, overrides
+
+    def _host_part(
+        self, record: Any
+    ) -> Tuple[Optional[str], List[mw.Schedule], List[mw.Override]]:
+        """``(host_ci_id, schedules, overrides)`` a service takes over from its
+        host: manual windows and manual overrides set at the host itself
+        (``HOST_MAINTENANCE_SOURCES``). ``host_ci_id`` is None when there is
+        nothing to take over — the monitor is the host, has no host CI apart from
+        its own, or the host has no such maintenance.
+
+        Deliberately NOT the windows a publisher stored for the host: the
+        orchestrator hands a host's planned windows to its services itself, and
+        only there a host can keep them to itself (``inherit: false``). A
+        service WITHOUT a ci_id of its own is not handled here either — it
+        borrows the host's ci_id and so follows everything stored for it."""
+        ci_id, host_ci_id = self.resolve_ci(record)
+        if not host_ci_id or host_ci_id == ci_id:
+            return None, [], []
+        schedules = self._host_windows_by_ci.get(host_ci_id)
+        overrides = self._host_overrides_by_ci.get(host_ci_id)
+        if not schedules and not overrides:
+            return None, [], []
+        return host_ci_id, list(schedules or ()), list(overrides or ())
+
+    def _evaluate(
+        self,
+        key: _MemoKey,
+        schedules: List[mw.Schedule],
+        overrides: List[mw.Override],
+        now: datetime,
+    ) -> mw.MaintenanceState:
+        """``mw.effective_state`` with a memo per ``key`` (monitors sharing a CI
+        and a host share one evaluation). An entry is reused only for a later
+        ``now`` that lies before both the TTL and the next known transition (end
+        of the running window, start of the next one, start of a future
+        override), so a reused state is never stale; ``reload()`` drops the memo
+        when the tables changed."""
         if not schedules and not overrides:
             return mw.MaintenanceState(False, None, None, None, None)
-        now = aware(now)
         memo = self._state_memo
-        key = (monitor_id if (own_schedules or own_overrides) else None, ci_id)
         hit = memo.get(key)
         if hit is not None and hit[0] <= now < hit[1]:
             return hit[2]
@@ -1995,6 +2102,7 @@ class MaintenanceManager:
                 if record is not None:
                     ms = self.cache.state_for(record, now)
                     item["in_maintenance"] = ms.active
+                    item["maintenance_from_host"] = self.cache.from_host(record, now)
                     rule = self.cache.rule_for(record)
                     item["rule"] = item["rule"] or (
                         mw.rule_to_dict(rule) if rule else None
@@ -2016,11 +2124,13 @@ class MaintenanceManager:
         now: datetime,
     ) -> None:
         """Add ``in_maintenance``, ``maintenance_until``, ``maintenance_source``,
-        ``maintenance_next_start`` and ``outage_since`` to a serialised monitor."""
+        ``maintenance_from_host``, ``maintenance_next_start`` and ``outage_since``
+        to a serialised monitor."""
         ms = self.cache.state_for(record, now)
         payload["in_maintenance"] = ms.active
         payload["maintenance_until"] = mw.iso(ms.until) if ms.until else None
         payload["maintenance_source"] = ms.source
+        payload["maintenance_from_host"] = ms.active and self.cache.from_host(record, now)
         payload["maintenance_next_start"] = (
             mw.iso(ms.next_start) if ms.next_start else None
         )

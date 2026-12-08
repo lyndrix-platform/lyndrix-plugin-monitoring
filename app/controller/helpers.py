@@ -337,5 +337,6 @@ def _maintenance_fields(monitor: Dict[str, Any]) -> Dict[str, Any]:
         "in_maintenance": bool(monitor.get("in_maintenance")),
         "maintenance_until": monitor.get("maintenance_until"),
         "maintenance_source": monitor.get("maintenance_source"),
+        "maintenance_from_host": bool(monitor.get("maintenance_from_host")),
         "outage_since": monitor.get("outage_since"),
     }

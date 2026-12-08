@@ -177,7 +177,7 @@ The basis is `core.api.maintenance` (core API ≥ 1.13): window formats `weekly`
 | `monitoring_overrides` | `override_id` (PK), `source`, `ci_ids_json`, `monitor_ids_json` (manual only), `until`, `started_at`, `ended_at`, `linger_minutes`, `reason` |
 | `monitoring_outages` | the outage clock per monitor (see below) |
 
-Each instance keeps an **in-memory cache** (`MaintenanceCache`): windows per `ci_id` and per `monitor_id`, active overrides, rules per `ci_id`, kind per `ci_id`, mapping host name → host `ci_id`. The probe hot path reads only this cache (no DB access per heartbeat). It is reloaded after every own write, on `monitoring:monitors_changed` (`reason: maintenance_windows`) from a peer, after inventory import, at bootstrap and at the latest every 5 minutes by the outage job. Times are stored naively in UTC in the tables; the controller converts them.
+Each instance keeps an **in-memory cache** (`MaintenanceCache`): windows per `ci_id` and per `monitor_id`, active overrides, rules per `ci_id`, kind per `ci_id`, mapping host name → host `ci_id`, and the manual windows/overrides set at a host itself (what its services follow). The probe hot path reads only this cache (no DB access per heartbeat). It is reloaded after every own write, on `monitoring:monitors_changed` (`reason: maintenance_windows`) from a peer, after inventory import, at bootstrap and at the latest every 5 minutes by the outage job. Times are stored naively in UTC in the tables; the controller converts them.
 
 ### `MAINTENANCE` state
 
@@ -187,7 +187,31 @@ Every heartbeat (active probe, passive result) runs through `_store_heartbeat`: 
 - Precedence for hosts and groups: `DOWN > UNKNOWN > MAINTENANCE > UP > PAUSED`.
 - Colour `--lx-state-maintenance` (core ≥ 1.11 / shell ≥ 1.8), fallback `--lx-state-paused`; badge `lx-badge--maintenance`; in the React UI "Maintenance · until hh:mm", its own counter in the header card, widget and NiceGUI page.
 - The probe job keeps running (recovery is detected); `MAINTENANCE` monitors are treated like `DOWN` in the sweep. `PassiveResult` with `MAINTENANCE` is rejected (validation error).
-- `GET /overview`, `/dashboard`, `/monitors/{id}` return per monitor `ci_id`, `in_maintenance`, `maintenance_until`, `maintenance_source` (`window` | `override`), `outage_since`; hosts additionally `monitor_ids`, `ci_ids`, `in_maintenance`, `maintenance_until`.
+- `GET /overview`, `/dashboard`, `/monitors/{id}` return per monitor `ci_id`, `in_maintenance`, `maintenance_until`, `maintenance_source` (`window` | `override`), `maintenance_from_host` (1.10.0, see *Maintenance of the host covers its services*), `outage_since`; hosts additionally `monitor_ids`, `ci_ids`, `in_maintenance`, `maintenance_until`.
+
+### Maintenance of the host covers its services (1.10.0)
+
+A service monitor with a CI of its own is evaluated with the windows and overrides stored for that CI. Since
+1.10.0 it additionally follows the maintenance an operator set **by hand at its host**:
+
+| At the host CI | Applies to the services on the host |
+|---|---|
+| manual override (`source = monitoring`) for the host CI or the host monitor | yes |
+| manual window (`source = monitoring`) for the host CI or the host monitor | yes |
+| window published by another source (orchestrator: planned windows) | no — the publisher hands them to the services itself (`inherited_from: host` / `host+own`); a host with `inherit: false` keeps them to itself |
+| override published by another source (orchestrator: running deploy) | no — a deploy override names the deployed service **and** its host, for every single service deploy |
+
+Inside such host maintenance a service behaves exactly as inside its own: `DOWN` is stored as `MAINTENANCE`, no
+outage is reported, the outage clock starts at the end (for an override ended early: after the linger). The read
+APIs keep `maintenance_source` (`window` | `override`) and add `maintenance_from_host: true` while nothing of the
+monitor's own is active. The host of a service is the `host_ci_id` of the monitor, otherwise the CI of the host
+monitor with the same `host_name`.
+
+A manual row counts as maintenance of the host when it names the host CI without a monitor, or was created for the
+host monitor. Maintenance created for one service **without** a CI of its own is stored under the host's `ci_id`
+(the service borrows it) and — as before — applies to the host and to the services that borrow that CI, not to the
+services with their own CI. Independent of all this, a host that is down holds the outages of its services
+(parent-down rule, see below).
 
 ### Outage clock and outage rule
 
