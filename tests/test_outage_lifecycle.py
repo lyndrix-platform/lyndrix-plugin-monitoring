@@ -334,3 +334,47 @@ def test_services_are_held_while_the_host_is_in_maintenance(svc, clock):
         _down(svc, mid)  # the service CI itself has no window
     stats = svc.maintenance.evaluate_outages(now=NOW + 30 * MIN)
     assert stats["held"] == 1 and stats["suppressed"] == 1 and _persisted(svc) == []
+
+
+# ── Windows a service inherits from its host ─────────────────────────────────
+
+
+def test_service_on_a_healthy_host_is_silent_inside_the_windows_inherited_from_its_host(svc, clock):
+    """The orchestrator (≥ 1.10) publishes a service with its own windows united
+    with those of its host (``inherited_from: "host+own"``). The service CI's item
+    is what counts here: inside the host's window no incident is created for the
+    service although the host itself is up (so the parent-down rule does not hold
+    it), and the same goes for its own window. A service whose item carries no
+    host window (the host said ``inherit: false``) reports as usual."""
+    host, services = _host_with_services(svc)
+    web, db = services[0], services[1]
+    host_window = _o._once(NOW - MIN, NOW + 30 * MIN)  # e.g. the nightly backup of the host
+    own_window = _o._once(NOW + 60 * MIN, NOW + 90 * MIN)
+    _o._publish(
+        svc,
+        _o._item(HOST_CI, windows=[host_window]),
+        _o._item(
+            WEB_CI, kind="service", windows=[own_window, host_window], inherited_from="host+own", host_ci_id=HOST_CI
+        ),
+        _o._item(DB_CI, kind="service", windows=[own_window], host_ci_id=HOST_CI),
+    )
+    mnt = svc.maintenance
+    stored = {row["ci_id"]: row["inherited_from"] for row in mnt.store.list_windows(source="iac-orchestrator")}
+    assert stored[WEB_CI] == "host+own" and stored[DB_CI] is None
+
+    _up(svc, host)
+    for mid in (web, db):
+        _down(svc, mid)
+    stats = mnt.evaluate_outages(now=NOW + 20 * MIN)  # inside the host's window
+    assert stats["suppressed"] == 1 and stats["held"] == 0
+    assert [p["monitor_id"] for p in _persisted(svc)] == [db], "only the service without the host's window reports"
+
+    # The web service's clock starts when the window ends: silent until ten minutes after it.
+    assert mnt.evaluate_outages(now=NOW + 39 * MIN)["persisted"] == 0
+    assert mnt.evaluate_outages(now=NOW + 40 * MIN)["persisted"] == 1
+    assert [p["monitor_id"] for p in _persisted(svc)] == [db, web]
+
+    # Its own window counts as well.
+    record = mnt._monitor_record(web)
+    assert mnt.cache.state_for(record, NOW + 70 * MIN).active
+    assert not mnt.cache.state_for(record, NOW + 50 * MIN).active
