@@ -45,8 +45,8 @@ except ImportError:
 
 manifest = ModuleManifest(
     id="lyndrix.plugin.state_monitoring",
-    name="State Monitoring",
-    version="1.10.0",
+    name="Monitoring",
+    version="1.10.1",
     description="Native infrastructure and service monitoring for Lyndrix.",
     author="Lyndrix",
     icon="monitor_heart",
@@ -61,7 +61,7 @@ manifest = ModuleManifest(
     react_routes=[
         {
             "path": "/monitoring",
-            "label": "State Monitoring",
+            "label": "Monitoring",
             "icon": "monitor_heart",
             "sidebar_visible": True,
         }

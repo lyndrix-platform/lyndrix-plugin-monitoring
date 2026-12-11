@@ -9,7 +9,7 @@ import PluginApp from './PluginApp'
   pluginRoutes: [
     {
       path: '/monitoring',
-      label: 'State Monitoring',
+      label: 'Monitoring',
       icon: 'monitor_heart',
       sidebar_visible: true,
     },
